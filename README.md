@@ -15,7 +15,7 @@ Ein Playwright-basierter Scraper für [herold.at](https://www.herold.at) (Öster
 
 ### 1. Repository klonen
 ```bash
-git clone https://github.com/Clashiii3838/herold-scraper.git
+git clone https://github.com/Clashiii3838/ScraperHeroldAUT.git
 cd herold-scraper
 ```
 
