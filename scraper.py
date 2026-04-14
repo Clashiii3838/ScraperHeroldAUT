@@ -1,422 +1,321 @@
 """
-scraper.py — Herold.at Business Lead Scraper
-Findet österreichische Betriebe ohne/mit schlechter Website für Kaltakquise.
+scraper.py — Herold.at Business Lead Scraper (API-basiert, kein Browser)
+
+Herold.at nutzt Qwik-Framework. Listings werden via q-data.json Endpoints
+als serialisierter Objekt-Graph geladen. Dieser Scraper ruft die Endpoints
+direkt ab und dekodiert das Qwik-Format ohne Browser.
 
 Verwendung:
   python scraper.py --category elektriker --city wien
-  python scraper.py --category restaurant --city graz --max-pages 5 --excel
+  python scraper.py --category maler --city graz --max-pages 5 --excel
   python scraper.py --list-categories
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import random
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+import pandas as pd
+
+from config import CATEGORIES, CITIES, build_qdata_url, parse_args
 
 # Force UTF-8 output so German umlauts display correctly on Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import pandas as pd
-from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
-
-try:
-    from playwright_stealth import Stealth
-    HAS_STEALTH = True
-except ImportError:
-    HAS_STEALTH = False
-
-from config import CATEGORIES, CITIES, build_url, parse_args
-
 # ---------------------------------------------------------------------------
 # Konstanten
 # ---------------------------------------------------------------------------
+
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
 ]
 
-LISTING_SELECTORS = [
-    "article",
-    "[data-testid*='company']",
-    "[data-testid*='result']",
-    ".company-entry",
-    ".search-result",
-    ".listing-item",
-    "li[class*='result']",
-    "div[class*='entry']",
-]
-
-PHONE_BUTTON_SELECTORS = [
-    "button:has-text('RUFNUMMER')",
-    "button:has-text('Rufnummer')",
-    "button:has-text('Nummer anzeigen')",
-    "button:has-text('Tel.')",
-    "[data-testid*='phone-reveal']",
-    "[aria-label*='Rufnummer']",
-]
-
+# Domains die nicht als "eigene Website" zählen
 BLOCKED_DOMAINS = {
     "herold.at", "google.com", "google.at", "maps.google",
-    "apple.com", "facebook.com", "instagram.com", "twitter.com",
+    "apple.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
     "linkedin.com", "yelp.com", "tripadvisor.com", "booking.com",
-    "foursquare.com", "youtube.com", "wikipedia.org",
+    "foursquare.com", "youtube.com", "wikipedia.org", "wko.at",
 }
 
+# Keys die ein Business-Listing-Objekt eindeutig identifizieren
+LISTING_REQUIRED_KEYS = frozenset({"name", "address", "contacts", "slug", "sid"})
+
 
 # ---------------------------------------------------------------------------
-# Hilfsfunktionen
+# Qwik q-data.json Decoder
 # ---------------------------------------------------------------------------
 
-def jitter(base: float, variance: float = 0.5) -> float:
-    return max(0.5, base + random.uniform(-variance, variance))
-
-
-def clean_phone(raw: str) -> str:
-    phone = raw.replace("tel:", "").replace("Tel:", "").strip()
-    phone = re.sub(r"\s+", " ", phone)
-    return phone
-
-
-def is_external_website(href: str) -> bool:
-    if not href or not href.startswith("http"):
-        return False
-    for blocked in BLOCKED_DOMAINS:
-        if blocked in href:
-            return False
-    return True
-
-
-def extract_json_ld(html_content: str) -> list[dict]:
-    results = []
-    for match in re.finditer(
-        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-        html_content, re.DOTALL | re.IGNORECASE
-    ):
+def _deref1(val: object, objs: list) -> object:
+    """Löst einen einzelnen Qwik-Referenz-String (base36-Index) auf."""
+    if isinstance(val, str):
         try:
-            data = json.loads(match.group(1))
-            if isinstance(data, list):
-                results.extend(data)
-            elif isinstance(data, dict):
-                results.append(data)
-        except json.JSONDecodeError:
+            idx = int(val, 36)
+            if 0 <= idx < len(objs):
+                return objs[idx]
+        except (ValueError, OverflowError):
             pass
-    return results
+    return val
+
+
+def _deref(val: object, objs: list, depth: int = 5) -> object:
+    """Rekursiver Qwik-Decoder — löst Referenzen bis zur angegebenen Tiefe auf."""
+    if depth <= 0:
+        return val
+    resolved = _deref1(val, objs)
+    if resolved is val:
+        return val
+    if isinstance(resolved, dict):
+        return {k: _deref(v, objs, depth - 1) for k, v in resolved.items()}
+    if isinstance(resolved, list):
+        return [_deref(v, objs, depth - 1) for v in resolved]
+    return _deref(resolved, objs, depth - 1)
+
+
+def _find_pagination(objs: list) -> dict | None:
+    """Sucht das Pagination-Objekt in _objs (hat Keys currentPage, totalPages etc.)."""
+    pagination_keys = frozenset({"currentPage", "totalPages", "totalItems", "pageSize"})
+    for obj in objs:
+        if isinstance(obj, dict) and pagination_keys.issubset(set(obj.keys())):
+            return obj
+    return None
+
+
+def _find_listings(objs: list) -> list[dict]:
+    """Extrahiert alle Business-Listing-Objekte aus _objs."""
+    return [
+        obj for obj in objs
+        if isinstance(obj, dict) and LISTING_REQUIRED_KEYS.issubset(set(obj.keys()))
+    ]
 
 
 # ---------------------------------------------------------------------------
-# Seitenzahl erkennen
+# HTTP-Fetch mit Retry
 # ---------------------------------------------------------------------------
 
-async def get_total_pages(page) -> int:
-    title = await page.title()
-    match = re.search(r'[Ss]eite\s+\d+\s*/\s*(\d+)', title)
-    if match:
-        return int(match.group(1))
-
-    # Fallback: Pagination-Elemente im DOM suchen
-    try:
-        pagination_text = await page.inner_text(
-            "nav[aria-label*='Pagination'], .pagination, [class*='pagination']",
-            timeout=3000,
-        )
-        match = re.search(r'/\s*(\d+)', pagination_text)
-        if match:
-            return int(match.group(1))
-    except Exception:
-        pass
-
-    return 1
-
-
-# ---------------------------------------------------------------------------
-# Listing-Container finden
-# ---------------------------------------------------------------------------
-
-async def find_listing_container(page):
-    for selector in LISTING_SELECTORS:
-        try:
-            await page.wait_for_selector(selector, timeout=5000)
-            cards = await page.query_selector_all(selector)
-            if len(cards) >= 3:
-                return selector, cards
-        except PlaywrightTimeoutError:
-            continue
-    return None, []
-
-
-# ---------------------------------------------------------------------------
-# Einzelnes Listing extrahieren
-# ---------------------------------------------------------------------------
-
-async def extract_listing(card, page, category_name: str, city_name: str) -> dict | None:
-    result = {
-        "Hat_Website": "Nein",
-        "Name": "",
-        "Telefon": "",
-        "Adresse": "",
-        "Website": "",
-        "Kategorie": category_name,
-        "Stadt": city_name,
-        "Herold_URL": "",
+def fetch_qdata(url: str, ua: str, retries: int = 3) -> dict | None:
+    headers = {
+        "User-Agent": ua,
+        "Accept": "application/json, */*",
+        "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
+        "Referer": "https://www.herold.at/",
     }
-
-    # --- JSON-LD (zuverlässigste Quelle) ---
-    card_html = await card.inner_html()
-    json_ld_items = extract_json_ld(card_html)
-    ld_data = {}
-    for item in json_ld_items:
-        if isinstance(item, dict) and item.get("@type") in (
-            "LocalBusiness", "Organization", "Restaurant", "Store",
-            "AutoRepair", "HomeAndConstructionBusiness",
-        ):
-            ld_data = item
-            break
-
-    # Name
-    if ld_data.get("name"):
-        result["Name"] = ld_data["name"].strip()
-    else:
-        for sel in ["h2", "h3", "h4", "[class*='name']", "[data-testid*='name']"]:
-            try:
-                el = await card.query_selector(sel)
-                if el:
-                    text = (await el.inner_text()).strip()
-                    if text and len(text) > 2:
-                        result["Name"] = text
-                        break
-            except Exception:
-                pass
-
-    if not result["Name"]:
-        return None  # Kein Name = kein valides Listing
-
-    # Herold-URL
-    try:
-        link = await card.query_selector("a[href*='/gelbe-seiten/']")
-        if link:
-            href = await link.get_attribute("href")
-            if href:
-                result["Herold_URL"] = (
-                    href if href.startswith("http") else f"https://www.herold.at{href}"
-                )
-    except Exception:
-        pass
-
-    # Website (vor Telefon, weil manche Buttons nachladen)
-    if ld_data.get("url") and is_external_website(ld_data["url"]):
-        result["Website"] = ld_data["url"]
-    else:
+    req = urllib.request.Request(url, headers=headers)
+    last_err = None
+    for attempt in range(retries):
         try:
-            links = await card.query_selector_all("a[href]")
-            for link in links:
-                href = await link.get_attribute("href") or ""
-                if is_external_website(href):
-                    result["Website"] = href
-                    break
-        except Exception:
-            pass
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+                print(f"  [HTTP {resp.status}] {url}")
+                return None
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"  [404] URL nicht gefunden: {url}")
+                return None
+            last_err = e
+            wait = 5 * (attempt + 1)
+            print(f"  [HTTP {e.code}] Versuch {attempt+1}/{retries}, warte {wait}s...")
+            time.sleep(wait)
+        except Exception as e:
+            last_err = e
+            wait = 5 * (attempt + 1)
+            print(f"  [Fehler] {e} — Versuch {attempt+1}/{retries}, warte {wait}s...")
+            time.sleep(wait)
+    print(f"  [Aufgegeben] {url}: {last_err}")
+    return None
 
-    result["Hat_Website"] = "Ja" if result["Website"] else "Nein"
 
-    # Telefon
-    if ld_data.get("telephone"):
-        result["Telefon"] = clean_phone(ld_data["telephone"])
-    else:
-        # Erst Reveal-Button klicken falls vorhanden
-        for btn_sel in PHONE_BUTTON_SELECTORS:
-            try:
-                btn = await card.query_selector(btn_sel)
-                if btn:
-                    await btn.click()
-                    await page.wait_for_timeout(int(random.uniform(300, 800)))
-                    break
-            except Exception:
-                pass
+# ---------------------------------------------------------------------------
+# Listing-Parsing
+# ---------------------------------------------------------------------------
 
-        try:
-            tel_link = await card.query_selector("a[href^='tel:']")
-            if tel_link:
-                raw = await tel_link.get_attribute("href") or ""
-                result["Telefon"] = clean_phone(raw)
-            else:
-                # Text-Fallback: Nummer im Text suchen
-                text = await card.inner_text()
-                phone_match = re.search(
-                    r'(\+43|0043|0)[1-9][\d\s/\-]{6,15}', text
-                )
-                if phone_match:
-                    result["Telefon"] = re.sub(r'\s+', ' ', phone_match.group(0)).strip()
-        except Exception:
-            pass
+def _is_real_website(url: str) -> bool:
+    if not isinstance(url, str) or not url.startswith("http"):
+        return False
+    return not any(blocked in url.lower() for blocked in BLOCKED_DOMAINS)
+
+
+def _format_phone(raw: str) -> str:
+    """Normalisiert die Herold-Telefonnummer (Format: '43 1 1234567' → '+43 1 1234567')."""
+    if not isinstance(raw, str):
+        return ""
+    raw = raw.strip()
+    if not raw:
+        return ""
+    # Herold liefert "43 ..." ohne führendes +
+    if raw and not raw.startswith("+") and not raw.startswith("0"):
+        raw = "+" + raw
+    return re.sub(r"\s+", " ", raw)
+
+
+def parse_listing(
+    raw: dict,
+    objs: list,
+    category_name: str,
+    city_name: str,
+) -> dict | None:
+    d = lambda v, depth=4: _deref(v, objs, depth)
+
+    name = d(raw.get("name", ""), 2)
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+
+    slug = d(raw.get("slug", ""), 2)
+    herold_url = (
+        f"https://www.herold.at/gelbe-seiten/{slug}/"
+        if isinstance(slug, str) and slug
+        else ""
+    )
 
     # Adresse
-    if ld_data.get("address"):
-        addr = ld_data["address"]
-        if isinstance(addr, dict):
-            parts = [
-                addr.get("streetAddress", ""),
-                addr.get("postalCode", ""),
-                addr.get("addressLocality", ""),
-            ]
-            result["Adresse"] = ", ".join(p for p in parts if p).strip()
-        elif isinstance(addr, str):
-            result["Adresse"] = addr.strip()
-    else:
-        for sel in [
-            "[itemprop='address']", "address", "[class*='address']",
-            "[data-testid*='address']",
-        ]:
-            try:
-                el = await card.query_selector(sel)
-                if el:
-                    text = (await el.inner_text()).strip()
-                    text = re.sub(r'\s+', ' ', text)
-                    if text and len(text) > 4:
-                        result["Adresse"] = text
-                        break
-            except Exception:
-                pass
+    addr_raw = d(raw.get("address", {}), 1)
+    adresse = ""
+    if isinstance(addr_raw, dict):
+        street = d(addr_raw.get("street", ""), 2)
+        zip_obj = d(addr_raw.get("zip", {}), 1)
+        city_obj = d(addr_raw.get("city", {}), 1)
+        zip_name = d(zip_obj.get("name", ""), 2) if isinstance(zip_obj, dict) else ""
+        city_name_addr = d(city_obj.get("name", ""), 2) if isinstance(city_obj, dict) else ""
+        parts = [p for p in [street, zip_name, city_name_addr] if isinstance(p, str) and p.strip()]
+        adresse = ", ".join(parts)
 
-    return result
+    # Contacts
+    contacts_raw = d(raw.get("contacts", []), 1)
+    telefon = ""
+    website = ""
+    email = ""
+
+    if isinstance(contacts_raw, list):
+        for c_ref in contacts_raw:
+            c = d(c_ref, 3)
+            if not isinstance(c, dict):
+                continue
+            ctype = d(c.get("type", ""), 2)
+            cval = d(c.get("value", ""), 2)
+            if not isinstance(ctype, str) or not isinstance(cval, str):
+                continue
+            if ctype == "PHONE" and not telefon:
+                telefon = _format_phone(cval)
+            elif ctype == "URL" and not website and _is_real_website(cval):
+                website = cval
+            elif ctype == "EMAIL" and not email and "@" in cval:
+                email = cval
+
+    return {
+        "Hat_Website": "Ja" if website else "Nein",
+        "Name": name,
+        "Telefon": telefon,
+        "Adresse": adresse,
+        "Website": website,
+        "Email": email,
+        "Kategorie": category_name,
+        "Stadt": city_name,
+        "Herold_URL": herold_url,
+    }
 
 
 # ---------------------------------------------------------------------------
 # Haupt-Scraping-Funktion
 # ---------------------------------------------------------------------------
 
-async def scrape(
+def scrape(
     category_key: str,
     city_key: str,
     max_pages: int = 0,
-    delay: float = 2.0,
-    headed: bool = False,
+    delay: float = 1.5,
 ) -> list[dict]:
 
     category_slug, category_name = CATEGORIES[category_key]
     city_slug, city_name = CITIES[city_key]
+    ua = random.choice(USER_AGENTS)
 
-    results = []
+    results: list[dict] = []
     request_count = 0
 
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=not headed)
-        context = await browser.new_context(
-            user_agent=random.choice(USER_AGENTS),
-            viewport={"width": 1280, "height": 900},
-            locale="de-AT",
-            extra_http_headers={
-                "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            },
-        )
-        page = await context.new_page()
+    # --- Erste Seite laden, um Gesamtseitenzahl zu ermitteln ---
+    url1 = build_qdata_url(city_slug, category_slug, 1)
+    print(f"\nLade: {url1}")
+    data = fetch_qdata(url1, ua)
+    if data is None:
+        print("[Fehler] Konnte erste Seite nicht laden. URL stimmt nicht oder Seite existiert nicht.")
+        print(f"  Tipp: Prüfe ob https://www.herold.at/gelbe-seiten/{city_slug}/{category_slug}/ existiert.")
+        return results
 
-        if HAS_STEALTH:
-            await Stealth().apply_stealth_async(page)
-        else:
-            print("[Hinweis] playwright-stealth nicht installiert — ohne Stealth-Modus.")
-
-        # Erste Seite laden
-        url = build_url(city_slug, category_slug, 1)
-        print(f"\nLade: {url}")
-
-        try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        except Exception as e:
-            print(f"[Fehler] Konnte Seite nicht laden: {e}")
-            await browser.close()
-            return results
-
-        # Cookie-Banner wegklicken falls vorhanden
-        for cookie_sel in [
-            "button:has-text('Alle akzeptieren')",
-            "button:has-text('Akzeptieren')",
-            "button:has-text('Accept')",
-            "#onetrust-accept-btn-handler",
-            "[aria-label*='accept']",
-        ]:
+    objs = data.get("_objs", [])
+    pagination = _find_pagination(objs)
+    if pagination:
+        def _safe_int(val, default):
             try:
-                btn = await page.query_selector(cookie_sel)
-                if btn:
-                    await btn.click()
-                    await page.wait_for_timeout(1000)
-                    break
-            except Exception:
-                pass
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+        total_pages = _safe_int(_deref(pagination.get("totalPages", 1), objs, 2), 1) or 1
+        total_items = _safe_int(_deref(pagination.get("totalItems", 0), objs, 2), 0)
+        print(f"Gefunden: {total_items} Einträge auf {total_pages} Seiten | "
+              f"Kategorie: {category_name} | Stadt: {city_name}\n")
+    else:
+        total_pages = 1
+        print(f"Keine Pagination gefunden, nehme 1 Seite an.\n")
 
-        total_pages = await get_total_pages(page)
-        if max_pages > 0:
-            total_pages = min(total_pages, max_pages)
+    if max_pages > 0:
+        total_pages = min(total_pages, max_pages)
 
-        print(f"Gefundene Seiten: {total_pages} | Kategorie: {category_name} | Stadt: {city_name}\n")
+    # --- Seite 1 auswerten ---
+    listings = _find_listings(objs)
+    page_results = []
+    for raw in listings:
+        entry = parse_listing(raw, objs, category_name, city_name)
+        if entry:
+            page_results.append(entry)
+    has_web = sum(1 for r in page_results if r["Hat_Website"] == "Ja")
+    print(f"Seite 1/{total_pages}: {len(page_results)} Listings "
+          f"(mit Website: {has_web} | ohne: {len(page_results)-has_web})")
+    results.extend(page_results)
+    request_count += 1
 
-        for page_num in range(1, total_pages + 1):
-            if page_num > 1:
-                url = build_url(city_slug, category_slug, page_num)
-                print(f"Seite {page_num}/{total_pages}: {url}")
-                try:
-                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                except PlaywrightTimeoutError:
-                    print(f"[Warnung] Timeout auf Seite {page_num}, überspringe...")
-                    continue
-                except Exception as e:
-                    print(f"[Fehler] Seite {page_num}: {e}")
-                    # Exponential Backoff
-                    for wait in [10, 30, 60]:
-                        print(f"  Warte {wait}s und versuche erneut...")
-                        await asyncio.sleep(wait)
-                        try:
-                            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                            break
-                        except Exception:
-                            continue
-                    else:
-                        continue
-            else:
-                print(f"Seite 1/{total_pages}")
+    # --- Weitere Seiten ---
+    for page_num in range(2, total_pages + 1):
+        jitter = random.uniform(-0.3, 0.3)
+        time.sleep(max(0.5, delay + jitter))
 
-            selector, cards = await find_listing_container(page)
-            if not cards:
-                print(f"  [Warnung] Keine Listings auf Seite {page_num} gefunden.")
-                print(f"  Seiten-Titel: {await page.title()}")
-                continue
+        # Längere Pause alle 50 Requests
+        if request_count % 50 == 0:
+            pause = random.uniform(15, 30)
+            print(f"\n[Rate Limiting] Pause {pause:.0f}s nach {request_count} Requests...\n")
+            time.sleep(pause)
 
-            print(f"  {len(cards)} Listings gefunden...")
+        url = build_qdata_url(city_slug, category_slug, page_num)
+        data = fetch_qdata(url, ua)
+        if data is None:
+            print(f"  [Warnung] Seite {page_num} konnte nicht geladen werden, überspringe.")
+            continue
 
-            page_results = []
-            for i, card in enumerate(cards):
-                try:
-                    data = await extract_listing(card, page, category_name, city_name)
-                    if data:
-                        page_results.append(data)
-                except Exception as e:
-                    print(f"  [Warnung] Fehler bei Listing {i+1}: {e}")
-                    continue
+        objs = data.get("_objs", [])
+        listings = _find_listings(objs)
+        page_results = []
+        for raw in listings:
+            entry = parse_listing(raw, objs, category_name, city_name)
+            if entry:
+                page_results.append(entry)
 
-            has_website = sum(1 for r in page_results if r["Hat_Website"] == "Ja")
-            no_website = len(page_results) - has_website
-            print(f"  Extrahiert: {len(page_results)} | Mit Website: {has_website} | Ohne: {no_website}")
-            results.extend(page_results)
-
-            request_count += 1
-
-            # Längere Pause alle 50 Requests
-            if request_count % 50 == 0:
-                pause = random.uniform(15, 30)
-                print(f"\n[Rate Limiting] Pause {pause:.0f}s nach {request_count} Requests...\n")
-                await asyncio.sleep(pause)
-            elif page_num < total_pages:
-                await asyncio.sleep(jitter(delay))
-
-        await browser.close()
+        has_web = sum(1 for r in page_results if r["Hat_Website"] == "Ja")
+        print(f"Seite {page_num}/{total_pages}: {len(page_results)} Listings "
+              f"(mit Website: {has_web} | ohne: {len(page_results)-has_web})")
+        results.extend(page_results)
+        request_count += 1
 
     return results
 
@@ -437,13 +336,13 @@ def save_results(
 
     df = pd.DataFrame(results, columns=[
         "Hat_Website", "Name", "Telefon", "Adresse",
-        "Website", "Kategorie", "Stadt", "Herold_URL",
+        "Website", "Email", "Kategorie", "Stadt", "Herold_URL",
     ])
 
-    # Remove duplicates (same listing can appear on multiple pages)
+    # Duplikate entfernen — nur nach Name+Adresse, da leere Telefonnummern
+    # bei drop_duplicates(Name, Telefon) verschiedene Firmen fälschlich entfernen würden
     before = len(df)
     df = df.drop_duplicates(subset=["Name", "Adresse"], keep="first")
-    df = df.drop_duplicates(subset=["Name", "Telefon"], keep="first")
     removed = before - len(df)
     if removed:
         print(f"[Info] {removed} doppelte Einträge entfernt.")
@@ -451,7 +350,7 @@ def save_results(
     if no_website_only:
         df = df[df["Hat_Website"] == "Nein"]
 
-    # Sortierung: Ohne Website zuerst, dann alphabetisch nach Name
+    # Sortierung: Ohne Website zuerst, dann alphabetisch
     df = df.sort_values(["Hat_Website", "Name"], ascending=[True, True])
     df = df.reset_index(drop=True)
 
@@ -463,25 +362,35 @@ def save_results(
     if save_excel:
         xlsx_path = str(Path(output_path).with_suffix(".xlsx"))
         with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Leads")
+            df.to_excel(writer, index=False, sheet_name="Leads", startrow=1)
             ws = writer.sheets["Leads"]
 
-            # Spaltenbreiten anpassen
             col_widths = {
                 "A": 12, "B": 35, "C": 18, "D": 40,
-                "E": 45, "F": 20, "G": 15, "H": 50,
+                "E": 45, "F": 30, "G": 20, "H": 15, "I": 55,
             }
             for col, width in col_widths.items():
                 ws.column_dimensions[col].width = width
 
-            # Grüne Markierung für Zeilen ohne Website
-            from openpyxl.styles import PatternFill
+            from openpyxl.styles import PatternFill, Font, Alignment
+            num_cols = len(df.columns)
+
+            # --- Branding-Zeile (Zeile 1) ---
+            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+            brand_cell = ws.cell(row=1, column=1)
+            brand_cell.value = "Arik Digital"
+            brand_cell.font = Font(bold=True, size=13, color="FFFFFF", name="Calibri")
+            brand_cell.fill = PatternFill(start_color="1A1A2E", end_color="1A1A2E", fill_type="solid")
+            brand_cell.alignment = Alignment(horizontal="center", vertical="center")
+            ws.row_dimensions[1].height = 22
+
+            # --- Grüne Färbung für Einträge ohne Website ---
             green_fill = PatternFill(
                 start_color="C6EFCE", end_color="C6EFCE", fill_type="solid"
             )
-            for row_idx, hat_website in enumerate(df["Hat_Website"], start=2):
+            for row_idx, hat_website in enumerate(df["Hat_Website"], start=3):
                 if hat_website == "Nein":
-                    for col_idx in range(1, 9):
+                    for col_idx in range(1, num_cols + 1):
                         ws.cell(row=row_idx, column=col_idx).fill = green_fill
 
         print(f"Excel gespeichert: {xlsx_path}")
@@ -517,24 +426,20 @@ def print_summary(results: list[dict], output_path: str):
 def main():
     args = parse_args()
 
-    print(f"\nHerold.at Scraper gestartet")
+    print(f"\nHerold.at Scraper gestartet (API-Modus)")
     print(f"Kategorie : {CATEGORIES[args.category][1]}")
     print(f"Stadt     : {CITIES[args.city][1]}")
     print(f"Max Seiten: {'alle' if args.max_pages == 0 else args.max_pages}")
     print(f"Output    : {args.output}")
 
-    if not HAS_STEALTH:
-        print("\n[Hinweis] Für bessere Ergebnisse: pip install playwright-stealth\n")
-
     start_time = time.time()
 
-    results = asyncio.run(scrape(
+    results = scrape(
         category_key=args.category,
         city_key=args.city,
         max_pages=args.max_pages,
         delay=args.delay,
-        headed=args.headed,
-    ))
+    )
 
     elapsed = time.time() - start_time
     print(f"\nScraping abgeschlossen in {elapsed:.0f}s")

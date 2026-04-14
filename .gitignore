@@ -19,6 +19,13 @@ env/
 .DS_Store
 Thumbs.db
 
+# Debug-Ausgaben (enthalten gescrapte Rohdaten)
+debug_api_responses.json
+debug_page.html
+
+# IDE
+.vscode/
+
 # Misc
 File1
 *.log

@@ -1,106 +1,124 @@
 """
 config.py — Kategorien, Städte und CLI-Argumente für den Herold.at Scraper
+
+Herold.at nutzt seit ~2024 Qwik-Framework. Daten werden via q-data.json
+Endpoints geladen. URL-Schema:
+  Seite 1:  /gelbe-seiten/{city}/{category}/q-data.json
+  Seite N:  /gelbe-seiten/{city}/{category}/seite/{N}/q-data.json
+
+Alle Slugs wurden live gegen die Herold.at API verifiziert (April 2026).
+Slugs mit Umlauten werden in build_qdata_url() automatisch URL-encoded.
 """
 
 import argparse
-
-# ---------------------------------------------------------------------------
-# Kategorien: user-key -> (herold-slug, display-name)
-# ---------------------------------------------------------------------------
-CATEGORIES = {
-    # Gastronomie
-    "restaurant":   ("restaurants-wirtshaeuser",    "Restaurants & Wirtshäuser"),
-    "cafe":         ("cafes-kaffeehaeuser",          "Cafés & Kaffeehäuser"),
-    "pizzeria":     ("pizzerien",                    "Pizzerien"),
-    "fastfood":     ("imbiss-fastfood",              "Imbiss & Fast Food"),
-    "baeckerei":    ("baeckereien",                  "Bäckereien"),
-    "konditorei":   ("konditoreien",                 "Konditoreien & Patisserien"),
-    "bar":          ("bars-pubs",                    "Bars & Pubs"),
-    "catering":     ("catering",                     "Catering"),
-    # Handwerker
-    "elektriker":   ("elektriker",                   "Elektriker"),
-    "installateur": ("installateur",                 "Installateure"),
-    "tischler":     ("tischler",                     "Tischler & Schreiner"),
-    "maler":        ("maler-lackierer",              "Maler & Lackierer"),
-    "dachdecker":   ("dachdecker",                   "Dachdecker"),
-    "spengler":     ("spengler",                     "Spengler"),
-    "fliesenleger": ("fliesenleger",                 "Fliesenleger"),
-    "bodenleger":   ("bodenleger",                   "Boden- & Parkettleger"),
-    "schlosser":    ("schlossereien",                "Schlossereien"),
-    "kfz":          ("kfz-werkstaetten",             "KFZ-Werkstätten"),
-    "zimmerer":     ("zimmermeister",                "Zimmermeister"),
-    "bau":          ("bauunternehmen",               "Bauunternehmen"),
-    # Lokale Händler
-    "lebensmittel": ("lebensmittelgeschaefte",       "Lebensmittelgeschäfte"),
-    "blumen":       ("blumengeschaefte",             "Blumengeschäfte"),
-    "mode":         ("bekleidungsgeschaefte",        "Bekleidungsgeschäfte"),
-    "haushaltsware":("haushaltsartikel",             "Haushaltsartikel"),
-    "spielzeug":    ("spielzeuggeschaefte",          "Spielzeuggeschäfte"),
-    "optiker":      ("optiker",                      "Optiker"),
-    "apotheke":     ("apotheken",                    "Apotheken"),
-}
-
-# ---------------------------------------------------------------------------
-# Städte: user-key -> (herold-slug, display-name)
-# ---------------------------------------------------------------------------
-CITIES = {
-    "wien":             ("wien",                "Wien"),
-    "graz":             ("graz",                "Graz"),
-    "linz":             ("linz",                "Linz"),
-    "salzburg":         ("salzburg",            "Salzburg"),
-    "innsbruck":        ("innsbruck",           "Innsbruck"),
-    "klagenfurt":       ("klagenfurt",          "Klagenfurt"),
-    "villach":          ("villach",             "Villach"),
-    "wels":             ("wels",                "Wels"),
-    "steyr":            ("steyr",               "Steyr"),
-    "feldkirch":        ("feldkirch",           "Feldkirch"),
-    "bregenz":          ("bregenz",             "Bregenz"),
-    "dornbirn":         ("dornbirn",            "Dornbirn"),
-    "amstetten":        ("amstetten",           "Amstetten"),
-    "klosterneuburg":   ("klosterneuburg",      "Klosterneuburg"),
-    "krems":            ("krems-an-der-donau",  "Krems an der Donau"),
-    "st-poelten":       ("st-poelten",          "St. Pölten"),
-    "wiener-neustadt":  ("wiener-neustadt",     "Wiener Neustadt"),
-    "leoben":           ("leoben",              "Leoben"),
-    "lienz":            ("lienz",               "Lienz"),
-    "eisenstadt":       ("eisenstadt",          "Eisenstadt"),
-}
+from urllib.parse import quote
 
 BASE_URL = "https://www.herold.at/gelbe-seiten"
 
+# ---------------------------------------------------------------------------
+# Kategorien: user-key -> (herold-slug, display-name)
+# Alle Slugs live verifiziert — 200 OK für /gelbe-seiten/wien/{slug}/q-data.json
+# ---------------------------------------------------------------------------
+CATEGORIES = {
+    # Gastronomie
+    "restaurant":   ("restaurant",                        "Restaurants"),
+    "cafe":         ("kaffeehaus",                        "Kaffeehäuser"),
+    "pizzeria":     ("pizzeria",                          "Pizzerien"),
+    "baeckerei":    ("bäckereien",                        "Bäckereien"),
+    "konditorei":   ("konditoren-zuckerbäcker",           "Konditoreien & Zuckerbäcker"),
+    "bar":          ("nachtclubs-bars",                   "Bars & Nachtclubs"),
+    "catering":     ("catering",                          "Catering"),
+    # Handwerker
+    "elektriker":   ("elektriker",                        "Elektriker"),
+    "installateur": ("installateur",                      "Installateure"),
+    "tischler":     ("tischlerei",                        "Tischlereien"),
+    "maler":        ("maler-anstreicher-u-lackierer",     "Maler, Anstreicher & Lackierer"),
+    "dachdecker":   ("dachdecker",                        "Dachdecker"),
+    "spengler":     ("spenglerei",                        "Spenglereien"),
+    "fliesenleger": ("fliesen--u-plattenverlegungen",     "Fliesen- & Plattenverlegungen"),
+    "bodenleger":   ("parkettbodenverlegung",             "Parkettbodenverlegung"),
+    "schlosser":    ("schlosserei",                       "Schlossereien"),
+    "kfz":          ("kfz-reparatur",                     "KFZ-Reparatur"),
+    "zimmerer":     ("zimmereien",                        "Zimmereien"),
+    "bau":          ("bauunternehmen",                    "Bauunternehmen"),
+    # Lokale Händler
+    "lebensmittel": ("lebensmittel-einzelhandel",         "Lebensmittel / Einzelhandel"),
+    "blumen":       ("blumenhändler",                     "Blumenhändler"),
+    "mode":         ("bekleidung-einzelhandel",           "Bekleidung / Einzelhandel"),
+    "haushaltsware":("haushaltsartikel",                  "Haushaltsartikel"),
+    "optiker":      ("optiker",                           "Optiker"),
+    "apotheke":     ("apotheke",                          "Apotheken"),
+}
 
-def build_url(city_slug: str, category_slug: str, page: int = 1) -> str:
-    url = f"{BASE_URL}/{city_slug}/{category_slug}/"
-    if page > 1:
-        url += f"?page={page}"
-    return url
+# ---------------------------------------------------------------------------
+# Städte / Regionen: user-key -> (herold-slug, display-name)
+#
+# Herold.at bietet Suche nach Wien (als Stadt) und nach Bundesland.
+# Stadtspezifische URLs für andere Städte (Graz, Linz, ...) existieren nicht.
+# Die bekannten Städte sind daher auf den jeweiligen Bundesland-Slug gemappt.
+# Alle Slugs live verifiziert (April 2026).
+# ---------------------------------------------------------------------------
+CITIES = {
+    # Wien — eigene Stadt-URL
+    "wien":             ("wien",                  "Wien"),
+    # Bundesländer — Stadt-Keys zeigen auf das jeweilige Bundesland
+    "graz":             ("steiermark",            "Steiermark (Graz)"),
+    "linz":             ("oberösterreich",        "Oberösterreich (Linz)"),
+    "salzburg":         ("salzburg",              "Salzburg"),
+    "innsbruck":        ("tirol",                 "Tirol (Innsbruck)"),
+    "klagenfurt":       ("kärnten",               "Kärnten (Klagenfurt)"),
+    "bregenz":          ("vorarlberg",            "Vorarlberg (Bregenz)"),
+    "st-poelten":       ("niederösterreich",      "Niederösterreich (St. Pölten)"),
+    "eisenstadt":       ("burgenland",            "Burgenland (Eisenstadt)"),
+    # Direkter Zugriff nach Bundesland
+    "steiermark":       ("steiermark",            "Steiermark"),
+    "oberoesterreich":  ("oberösterreich",        "Oberösterreich"),
+    "niederoesterreich":("niederösterreich",      "Niederösterreich"),
+    "tirol":            ("tirol",                 "Tirol"),
+    "kaernten":         ("kärnten",               "Kärnten"),
+    "vorarlberg":       ("vorarlberg",            "Vorarlberg"),
+    "burgenland":       ("burgenland",            "Burgenland"),
+}
+
+
+def build_qdata_url(city_slug: str, category_slug: str, page: int = 1) -> str:
+    """Gibt die q-data.json URL für eine Suchanfrage zurück.
+    Slugs mit Umlauten (z.B. 'bäckereien') werden automatisch URL-encoded.
+    """
+    city = quote(city_slug, safe="-")
+    category = quote(category_slug, safe="-")
+    if page <= 1:
+        return f"{BASE_URL}/{city}/{category}/q-data.json"
+    return f"{BASE_URL}/{city}/{category}/seite/{page}/q-data.json"
 
 
 def print_categories():
-    print(f"\n{'Key':<16} {'Display Name':<35} {'Herold-Slug'}")
-    print("-" * 75)
+    print(f"\n{'Key':<16} {'Display Name':<38} {'Herold-Slug'}")
+    print("-" * 78)
     groups = [
-        ("--- Gastronomie ---", ["restaurant", "cafe", "pizzeria", "fastfood",
+        ("--- Gastronomie ---", ["restaurant", "cafe", "pizzeria",
                                   "baeckerei", "konditorei", "bar", "catering"]),
         ("--- Handwerker ---",  ["elektriker", "installateur", "tischler", "maler",
                                   "dachdecker", "spengler", "fliesenleger", "bodenleger",
                                   "schlosser", "kfz", "zimmerer", "bau"]),
-        ("--- Lokale Händler ---", ["lebensmittel", "blumen", "mode", "haushaltsware",
-                                    "spielzeug", "optiker", "apotheke"]),
+        ("--- Lokale Händler ---", ["lebensmittel", "blumen", "mode",
+                                    "haushaltsware", "optiker", "apotheke"]),
     ]
     for group_name, keys in groups:
         print(f"\n{group_name}")
         for k in keys:
             slug, name = CATEGORIES[k]
-            print(f"  {k:<14} {name:<35} {slug}")
+            print(f"  {k:<14} {name:<38} {slug}")
     print()
 
 
 def print_cities():
-    print(f"\n{'Key':<20} {'Display Name':<25} {'Herold-Slug'}")
-    print("-" * 65)
+    print(f"\n{'Key':<20} {'Anzeigename':<35} {'Herold-Slug'}")
+    print("-" * 75)
+    print("  (Wien hat eine eigene Stadt-URL; alle anderen sind Bundesland-Suchen)")
+    print()
     for k, (slug, name) in CITIES.items():
-        print(f"  {k:<18} {name:<25} {slug}")
+        print(f"  {k:<18} {name:<35} {slug}")
     print()
 
 
@@ -112,7 +130,7 @@ def parse_args():
 Beispiele:
   python scraper.py --category elektriker --city wien
   python scraper.py --category restaurant --city graz --max-pages 5 --excel
-  python scraper.py --category tischler --city linz --no-website-only
+  python scraper.py --category maler --city linz --no-website-only
   python scraper.py --list-categories
   python scraper.py --list-cities
         """,
@@ -126,10 +144,8 @@ Beispiele:
                         help="Maximale Seitenanzahl (0 = alle, default: 0)")
     parser.add_argument("--output", "-o", default=None,
                         help="Ausgabe-CSV-Dateiname (default: leads_{category}_{city}.csv)")
-    parser.add_argument("--delay", type=float, default=2.0,
-                        help="Wartezeit zwischen Seiten in Sekunden (default: 2.0)")
-    parser.add_argument("--headed", action="store_true",
-                        help="Browser-Fenster anzeigen (Debug-Modus)")
+    parser.add_argument("--delay", type=float, default=1.5,
+                        help="Wartezeit zwischen Seiten in Sekunden (default: 1.5)")
     parser.add_argument("--excel", action="store_true",
                         help="Zusätzlich eine .xlsx Datei speichern")
     parser.add_argument("--no-website-only", action="store_true",
